@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     future::Future,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -17,10 +17,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::{
-    monitor::{self, Metrics, Snapshot},
-    operations::{self, Docker, DockerItem, Listing, RemoteText, Unit},
+    monitor::{self, History, Metrics, Snapshot},
+    operations::{self, Docker, DockerItem, Listing, OverviewDetails, RemoteText, Unit},
     ssh::{ConnectionError, Session, local_path, parse_address, quote},
-    store::{Profile, Recipe, Store},
+    store::{Activity, ActivityEvent, Profile, Recipe, Store, unix_now},
     terminal::{Shell, Viewport},
 };
 
@@ -87,6 +87,7 @@ pub struct ProfileForm {
     pub id: Option<String>,
     pub address: Entity<InputState>,
     pub name: Entity<InputState>,
+    pub description: Entity<InputState>,
     pub group: Entity<InputState>,
     pub key_path: Entity<InputState>,
     pub secret: Entity<InputState>,
@@ -107,16 +108,17 @@ pub fn input(
     })
 }
 
-pub fn multi_input(
+fn multi_input(
     window: &mut Window,
     cx: &mut App,
     hint: &'static str,
     value: &str,
+    rows: usize,
 ) -> Entity<InputState> {
     cx.new(|cx| {
         InputState::new(window, cx)
             .multi_line(true)
-            .rows(13)
+            .rows(rows)
             .placeholder(hint)
             .default_value(value.to_owned())
     })
@@ -151,6 +153,14 @@ pub enum Action {
     Deploy(Recipe),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServerStatus {
+    Online,
+    Offline,
+    Connecting,
+    Failed,
+}
+
 pub struct Workspace {
     runtime: Handle,
     store: Arc<Mutex<Store>>,
@@ -169,7 +179,13 @@ pub struct Workspace {
     pub notice: Option<String>,
     pub metrics_error: Option<String>,
     pub metrics: Option<Metrics>,
-    pub history: VecDeque<f64>,
+    pub metrics_at: Option<i64>,
+    pub history: History,
+    pub overview_details: Option<OverviewDetails>,
+    details_requested: Option<Instant>,
+    details_loading: bool,
+    activity: HashMap<String, Activity>,
+    connection_checks: HashMap<String, (i64, bool)>,
     pub units: Vec<Unit>,
     pub docker_kind: Docker,
     pub docker: Vec<DockerItem>,
@@ -206,6 +222,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Self {
         let selected = profiles.first().map(|profile| profile.id.clone());
+        let activity = store.activity().unwrap_or_else(|error| {
+            tracing::warn!(%error, "Could not load server activity");
+            HashMap::new()
+        });
         let store = Arc::new(Mutex::new(store));
         let log_filter = input(window, cx, "Filter visible lines", "");
         cx.observe(&log_filter, |_, _, cx| cx.notify()).detach();
@@ -227,7 +247,13 @@ impl Workspace {
             notice: None,
             metrics_error: None,
             metrics: None,
-            history: VecDeque::new(),
+            metrics_at: None,
+            history: History::default(),
+            overview_details: None,
+            details_requested: None,
+            details_loading: false,
+            activity,
+            connection_checks: HashMap::new(),
             units: Vec::new(),
             docker_kind: Docker::Containers,
             docker: Vec::new(),
@@ -255,12 +281,90 @@ impl Workspace {
             deploying: false,
         };
         workspace.load_recipe(window, cx);
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                timer.timer(Duration::from_secs(30)).await;
+                if view
+                    .update(cx, |this, cx| {
+                        if this.page == Page::Overview
+                            && this.session.is_none()
+                            && this.selected.is_some()
+                            && this.form.is_none()
+                            && this.confirmation.is_none()
+                        {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         workspace
     }
 
     pub fn profile(&self) -> Option<&Profile> {
         let selected = self.selected.as_ref()?;
         self.profiles.iter().find(|profile| &profile.id == selected)
+    }
+
+    pub fn server_status(&self, profile: &Profile) -> ServerStatus {
+        if self.selected.as_ref() == Some(&profile.id) {
+            if self.connecting {
+                return ServerStatus::Connecting;
+            }
+            if self.session.is_some() {
+                return ServerStatus::Online;
+            }
+        }
+        if self
+            .connection_checks
+            .get(&profile.id)
+            .is_some_and(|(_, failed)| *failed)
+        {
+            ServerStatus::Failed
+        } else {
+            ServerStatus::Offline
+        }
+    }
+
+    pub fn activity(&self) -> Option<&Activity> {
+        self.selected.as_ref().and_then(|id| self.activity.get(id))
+    }
+
+    pub fn last_checked(&self) -> Option<i64> {
+        let id = self.selected.as_ref()?;
+        [
+            self.connection_checks.get(id).map(|(time, _)| *time),
+            self.activity().and_then(|activity| activity.last_ssh),
+            self.metrics_at,
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+    }
+
+    fn record_activity(&mut self, profile: Profile, event: ActivityEvent) {
+        let activity = self.activity.entry(profile.id.clone()).or_default();
+        match event {
+            ActivityEvent::SshConnected(time) => activity.last_ssh = Some(time),
+            ActivityEvent::Deployment(time, succeeded) => {
+                activity.last_deployment = Some((time, succeeded))
+            }
+        }
+        let store = self.store.clone();
+        self.runtime.spawn_blocking(move || {
+            let result = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("Local database is unavailable"))
+                .and_then(|store| store.record_activity(&profile, event));
+            if let Err(error) = result {
+                tracing::warn!(%error, "Could not save server activity");
+            }
+        });
     }
 
     pub fn locked(&self) -> bool {
@@ -272,6 +376,7 @@ impl Workspace {
             return;
         }
         self.disconnect();
+        self.reset_overview();
         self.form = None;
         self.confirmation = None;
         self.selected = Some(id);
@@ -302,11 +407,13 @@ impl Workspace {
                 "user@server.example.com",
                 &profile.as_ref().map_or_else(String::new, Profile::address),
             ),
-            name: input(
+            name: input(window, cx, "Defaults to the hostname", field(|p| &p.name)),
+            description: multi_input(
                 window,
                 cx,
-                "Uses the hostname by default",
-                field(|p| &p.name),
+                "Role, environment, or notes",
+                field(|p| &p.description),
+                2,
             ),
             group: input(window, cx, "Production", field(|p| &p.group)),
             key_path: input(window, cx, "~/.ssh/id_ed25519", field(|p| &p.key_path)),
@@ -412,6 +519,7 @@ impl Workspace {
                     .clone()
                     .unwrap_or_else(|| Uuid::new_v4().to_string()),
                 name,
+                description: value(&form.description),
                 group: value(&form.group),
                 host,
                 port,
@@ -448,10 +556,28 @@ impl Workspace {
             cx,
             move |this, (id, profiles), window, cx| {
                 this.form = None;
+                let mut same_connection = false;
+                if let Some((old, new)) = this
+                    .profile()
+                    .filter(|p| p.id == id)
+                    .zip(profiles.iter().find(|p| p.id == id))
+                {
+                    let same_endpoint = old.host == new.host && old.port == new.port;
+                    same_connection = same_endpoint
+                        && old.user == new.user
+                        && old.key_path == new.key_path
+                        && old.credential_id == new.credential_id
+                        && old.fingerprint == new.fingerprint;
+                    if !same_endpoint {
+                        this.activity.remove(&id);
+                        this.connection_checks.remove(&id);
+                    }
+                }
                 this.profiles = profiles;
-                this.disconnect();
-                this.selected = None;
-                this.select_profile(id, window, cx);
+                if !same_connection {
+                    this.selected = None;
+                    this.select_profile(id, window, cx);
+                }
                 if adding {
                     this.connect(window, cx);
                 } else {
@@ -505,8 +631,12 @@ impl Workspace {
                     |this, profiles, window, cx| {
                         this.disconnect();
                         this.form = None;
+                        if let Some(id) = this.selected.take() {
+                            this.activity.remove(&id);
+                            this.connection_checks.remove(&id);
+                        }
                         this.profiles = profiles;
-                        this.selected = None;
+                        this.reset_overview();
                         if let Some(profile) = this.profiles.first() {
                             this.select_profile(profile.id.clone(), window, cx);
                         }
@@ -583,18 +713,27 @@ impl Workspace {
                 this.connecting_job = None;
                 match result {
                     Ok(session) => {
+                        this.reset_overview();
+                        this.connection_checks.insert(profile.id.clone(), (unix_now(), false));
+                        this.record_activity(profile, ActivityEvent::SshConnected(unix_now()));
                         this.session = Some(session.clone());
                         this.monitor(session, id, cx);
                         this.refresh(window, cx);
                     }
                     Err(error) => match error.downcast_ref::<ConnectionError>() {
-                        Some(ConnectionError::UnknownHost(fingerprint)) => this.confirm(
-                            format!("Trust {}?", profile.address()),
-                            "Confirm this fingerprint with your server administrator or server console before trusting it.",
-                            Action::TrustHost(profile, fingerprint.clone()),
-                            cx,
-                        ),
-                        _ => this.fail(error, cx),
+                        Some(ConnectionError::UnknownHost(fingerprint)) => {
+                            this.connection_checks.insert(profile.id.clone(), (unix_now(), false));
+                            this.confirm(
+                                format!("Trust {}?", profile.address()),
+                                "Confirm this fingerprint with your server administrator or server console before trusting it.",
+                                Action::TrustHost(profile, fingerprint.clone()),
+                                cx,
+                            );
+                        }
+                        _ => {
+                            this.connection_checks.insert(profile.id, (unix_now(), true));
+                            this.fail(error, cx);
+                        }
                     },
                 }
                 cx.notify();
@@ -615,9 +754,8 @@ impl Workspace {
             });
         }
         self.connecting = false;
-        self.metrics = None;
         self.metrics_error = None;
-        self.history.clear();
+        self.details_loading = false;
         self.units.clear();
         self.docker.clear();
         self.detail = None;
@@ -629,6 +767,46 @@ impl Workspace {
         self.shells.clear();
         self.active_shell = None;
         self.deploy_output.clear();
+    }
+
+    fn reset_overview(&mut self) {
+        self.metrics = None;
+        self.metrics_at = None;
+        self.metrics_error = None;
+        self.history = History::default();
+        self.overview_details = None;
+        self.details_loading = false;
+        self.details_requested = None;
+    }
+
+    fn refresh_overview_details(&mut self, session: Session, id: u64, cx: &Context<Self>) {
+        if self.details_loading
+            || self
+                .details_requested
+                .is_some_and(|time| time.elapsed() < Duration::from_secs(20))
+        {
+            return;
+        }
+        self.details_requested = Some(Instant::now());
+        self.details_loading = true;
+        let job = self
+            .runtime
+            .spawn(async move { operations::overview_details(&session).await });
+        cx.spawn(async move |view, cx| {
+            let result = job.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.connection_id != id {
+                    return;
+                }
+                this.details_loading = false;
+                match result {
+                    Ok(details) => this.overview_details = Some(details),
+                    Err(error) => tracing::warn!(%error, "Overview details worker exited"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn monitor(&self, session: Session, id: u64, cx: &Context<Self>) {
@@ -644,13 +822,22 @@ impl Workspace {
                         if session.is_closed() {
                             if !this.locked() {
                                 this.disconnect();
+                                if let Some(profile) = this.selected.clone() {
+                                    this.connection_checks.insert(profile, (unix_now(), true));
+                                }
                                 this.error = Some("The SSH connection closed".into());
                                 cx.notify();
                                 return None;
                             }
                             return Some(false);
                         }
-                        Some(this.page == Page::Overview && this.form.is_none())
+                        let overview = this.page == Page::Overview
+                            && this.form.is_none()
+                            && this.confirmation.is_none();
+                        if overview {
+                            this.refresh_overview_details(session.clone(), id, cx);
+                        }
+                        Some(overview)
                     })
                     .ok()
                     .flatten();
@@ -669,6 +856,13 @@ impl Workspace {
                             if this.connection_id != id {
                                 return;
                             }
+                            if let Some((checked, _)) = this
+                                .selected
+                                .as_ref()
+                                .and_then(|id| this.connection_checks.get_mut(id))
+                            {
+                                *checked = unix_now();
+                            }
                             match result {
                                 Ok(snapshot) => {
                                     let metrics = Metrics::new(
@@ -676,19 +870,14 @@ impl Workspace {
                                         Instant::now(),
                                         this.metrics.as_ref(),
                                     );
-                                    if let Some(cpu) = metrics.cpu {
-                                        if this.history.len() == 36 {
-                                            this.history.pop_front();
-                                        }
-                                        this.history.push_back(cpu);
-                                    }
+                                    this.history.push(&metrics);
+                                    this.metrics_at = Some(unix_now());
                                     this.metrics = Some(metrics);
                                     this.metrics_error = None;
                                 }
                                 Err(error) => {
                                     this.metrics_error = Some(format!("{error:#}"));
-                                    this.metrics = None;
-                                    this.history.clear();
+                                    this.history = History::default();
                                 }
                             }
                             cx.notify();
@@ -852,7 +1041,7 @@ impl Workspace {
             window,
             cx,
             |this, file, window, cx| {
-                let field = multi_input(window, cx, "", &file.text);
+                let field = multi_input(window, cx, "", &file.text, 13);
                 this.editor = Some((file, field));
             },
         );
@@ -885,7 +1074,7 @@ impl Workspace {
             window,
             cx,
             |this, file, window, cx| {
-                let field = multi_input(window, cx, "", &file.text);
+                let field = multi_input(window, cx, "", &file.text, 13);
                 this.editor = Some((file, field));
                 this.detail = None;
             },
@@ -1250,6 +1439,9 @@ impl Workspace {
         if self.locked() {
             return;
         }
+        let Some(profile) = self.profile().cloned() else {
+            return;
+        };
         self.deploying = true;
         self.deploy_output.clear();
         self.error = None;
@@ -1277,6 +1469,10 @@ impl Workspace {
                 .and_then(|result| result);
             let _ = view.update(cx, |this, cx| {
                 this.deploying = false;
+                this.record_activity(
+                    profile,
+                    ActivityEvent::Deployment(unix_now(), result.is_ok()),
+                );
                 match result {
                     Ok(()) => this.notice = Some("Deployment completed".into()),
                     Err(error) => this.fail(error, cx),

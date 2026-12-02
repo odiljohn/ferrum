@@ -277,22 +277,24 @@ impl Session {
     ) -> Result<()> {
         let channel = self.channel().await?;
         let (mut reader, writer) = channel.split();
-        let setup = timeout(OPEN_TIMEOUT, async {
-            writer
-                .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
-                .await?;
-            expect_success(&mut reader)
-                .await
-                .context("PTY request failed")?;
-            writer.request_shell(true).await?;
-            expect_success(&mut reader)
-                .await
-                .context("Shell request failed")?;
-            Ok::<_, anyhow::Error>(())
-        })
-        .await;
         let result = async {
-            setup.context("Starting the shell timed out")??;
+            let setup = async {
+                writer
+                    .request_pty(true, "xterm-256color", cols, rows, 0, 0, &[])
+                    .await?;
+                wait_for_terminal_reply(&mut reader, &output)
+                    .await
+                    .context("PTY request failed")?;
+                writer.request_shell(true).await?;
+                wait_for_terminal_reply(&mut reader, &output)
+                    .await
+                    .context("Shell request failed")?;
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {
+                reply = timeout(OPEN_TIMEOUT, setup) => reply.context("Starting the shell timed out")??,
+                _ = &mut stop => return Ok(()),
+            }
             let receive = async {
                 while let Some(event) = reader.wait().await {
                     match event {
@@ -368,10 +370,26 @@ impl Session {
     }
 }
 
-async fn expect_success(channel: &mut russh::ChannelReadHalf) -> Result<()> {
-    match channel.wait().await {
-        Some(ChannelMsg::Success) => Ok(()),
-        _ => bail!("The server rejected the channel request"),
+async fn wait_for_terminal_reply(
+    channel: &mut russh::ChannelReadHalf,
+    output: &mpsc::Sender<Vec<u8>>,
+) -> Result<()> {
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Failure) => bail!("The SSH server refused the request"),
+            Some(ChannelMsg::Close) | None => {
+                bail!("The SSH channel closed before the server replied")
+            }
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                output
+                    .send(data.to_vec())
+                    .await
+                    .context("The terminal tab closed")?;
+            }
+            // OpenSSH can adjust the channel window before acknowledging the shell.
+            _ => {}
+        }
     }
 }
 
@@ -470,7 +488,9 @@ mod tests {
         server,
     };
 
-    struct Fixture;
+    struct Fixture {
+        refuse_shell: bool,
+    }
 
     impl server::Handler for Fixture {
         type Error = russh::Error;
@@ -497,6 +517,43 @@ mod tests {
             Ok(())
         }
 
+        async fn pty_request(
+            &mut self,
+            channel: ChannelId,
+            _term: &str,
+            _cols: u32,
+            _rows: u32,
+            _pixel_width: u32,
+            _pixel_height: u32,
+            _modes: &[(russh::Pty, u32)],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn shell_request(
+            &mut self,
+            channel: ChannelId,
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            if self.refuse_shell {
+                return session.channel_failure(channel);
+            }
+            session.data(channel, b"opening shell\r\n".as_slice())?;
+            session.channel_success(channel)
+        }
+
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut server::Session,
+        ) -> Result<(), Self::Error> {
+            session.data(channel, data.to_vec())?;
+            session.eof(channel)?;
+            session.close(channel)
+        }
+
         async fn exec_request(
             &mut self,
             channel: ChannelId,
@@ -504,8 +561,19 @@ mod tests {
             session: &mut server::Session,
         ) -> Result<(), Self::Error> {
             session.channel_success(channel)?;
-            if command == b"fixture-ok" {
-                session.data(channel, b"sample output\n".as_slice())?;
+            let output: Option<&[u8]> = match command {
+                b"fixture-ok" => Some(b"sample output\n"),
+                command if command.starts_with(b"LC_ALL=C systemctl list-units") => Some(
+                    b"app.service loaded active running App\ndb.service loaded failed failed Database\n",
+                ),
+                command if command.starts_with(b"docker ps") => Some(b"abc123\nxyz456\n"),
+                command if command.starts_with(b"journalctl ") => Some(
+                    br#"{"MESSAGE":"Database failed","SYSLOG_IDENTIFIER":"db","PRIORITY":"3","__REALTIME_TIMESTAMP":"42000000"}"#,
+                ),
+                _ => None,
+            };
+            if let Some(output) = output {
+                session.data(channel, output)?;
                 session.exit_status_request(channel, 0)?;
             } else {
                 session.extended_data(channel, 1, b"sample error\n".as_slice())?;
@@ -518,6 +586,7 @@ mod tests {
 
     async fn fixture(
         expected: Option<&str>,
+        refuse_shell: bool,
     ) -> (
         Result<client::Handle<Verifier>, russh::Error>,
         Option<String>,
@@ -531,7 +600,9 @@ mod tests {
         };
         let (left, right) = tokio::io::duplex(64 * 1024);
         tokio::spawn(async move {
-            if let Ok(session) = server::run_stream(Arc::new(config), left, Fixture).await {
+            if let Ok(session) =
+                server::run_stream(Arc::new(config), left, Fixture { refuse_shell }).await
+            {
                 let _ = session.await;
             }
         });
@@ -548,6 +619,19 @@ mod tests {
         .unwrap();
         let observed = observed.lock().unwrap().clone();
         (handle, observed, actual)
+    }
+
+    async fn authenticated_fixture(refuse_shell: bool) -> Session {
+        let (handle, _, _) = fixture(None, refuse_shell).await;
+        let mut handle = handle.unwrap();
+        assert!(
+            handle
+                .authenticate_password("fixture", "fixture-password")
+                .await
+                .unwrap()
+                .success()
+        );
+        Session(Arc::new(handle))
     }
 
     #[test]
@@ -584,34 +668,92 @@ mod tests {
 
     #[tokio::test]
     async fn discovers_an_unpinned_key_without_authenticating() {
-        let (session, observed, actual) = fixture(Some("")).await;
+        let (session, observed, actual) = fixture(Some(""), false).await;
         assert!(session.is_err());
         assert_eq!(observed.as_deref(), Some(actual.as_str()));
     }
 
     #[tokio::test]
     async fn rejects_mismatched_host_key_during_handshake() {
-        let (session, observed, actual) = fixture(Some("different fingerprint")).await;
+        let (session, observed, actual) = fixture(Some("different fingerprint"), false).await;
         assert!(session.is_err());
         assert_eq!(observed.as_deref(), Some(actual.as_str()));
     }
 
     #[tokio::test]
     async fn produces_remote_output_and_reports_failed_commands() {
-        let (handle, _, _) = fixture(None).await;
-        let mut handle = handle.unwrap();
-        assert!(
-            handle
-                .authenticate_password("fixture", "fixture-password")
-                .await
-                .unwrap()
-                .success()
-        );
-        let session = Session(Arc::new(handle));
+        let session = authenticated_fixture(false).await;
         assert_eq!(session.exec("fixture-ok").await.unwrap(), "sample output\n");
         let error = session.exec("fixture-error").await.unwrap_err().to_string();
         assert!(error.contains("exit 3"));
         assert!(error.contains("sample error"));
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn collects_overview_services_containers_and_journal_from_ssh() {
+        let session = authenticated_fixture(false).await;
+        let overview = timeout(
+            Duration::from_secs(5),
+            crate::operations::overview_details(&session),
+        )
+        .await
+        .unwrap();
+        let services = overview.services.unwrap();
+        assert_eq!(services.running, 1);
+        assert_eq!(services.failed, ["db.service"]);
+        assert_eq!(overview.docker.unwrap(), 2);
+        let journal = overview.journal.unwrap();
+        assert_eq!(journal.len(), 1);
+        assert_eq!(journal[0].source, "db");
+        assert_eq!(journal[0].text, "Database failed");
+        assert_eq!(journal[0].priority, Some(3));
+        assert_eq!(journal[0].time, Some(42));
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn starts_terminal_when_output_arrives_before_shell_acknowledgment() {
+        let session = authenticated_fixture(false).await;
+        let (keys, input) = mpsc::channel(4);
+        let (output, mut frames) = mpsc::channel(4);
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        timeout(Duration::from_secs(5), async {
+            let interaction = async {
+                assert_eq!(frames.recv().await.unwrap(), b"opening shell\r\n");
+                keys.send(TerminalInput::Bytes(b"echo\r".to_vec()))
+                    .await
+                    .unwrap();
+                assert_eq!(frames.recv().await.unwrap(), b"echo\r");
+            };
+            let (terminal, ()) = tokio::join!(
+                session.terminal(80, 24, input, output, stopped),
+                interaction
+            );
+            terminal.unwrap();
+        })
+        .await
+        .unwrap();
+        session.disconnect().await;
+    }
+
+    #[tokio::test]
+    async fn reports_explicit_shell_refusal() {
+        let session = authenticated_fixture(true).await;
+        let (_keys, input) = mpsc::channel(4);
+        let (output, _frames) = mpsc::channel(4);
+        let (_stop, stopped) = tokio::sync::oneshot::channel();
+        let error = timeout(
+            Duration::from_secs(5),
+            session.terminal(80, 24, input, output, stopped),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "Shell request failed: The SSH server refused the request"
+        );
         session.disconnect().await;
     }
 }

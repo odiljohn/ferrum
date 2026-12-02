@@ -1,9 +1,13 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::{Duration, Instant},
+};
 
 pub const COMMAND: &str = r#"export LC_ALL=C
 awk 'NR == 1 && $1 == "cpu" {print "cpu", $2, $3, $4, $5, $6, $7, $8, $9}' /proc/stat
 awk '/^MemTotal:/ {total=$2} /^MemAvailable:/ {available=$2} END {print "mem", total, available}' /proc/meminfo
-df -Pk / | awk 'END {print "disk", $2, $3}'
+df -Pk / | awk 'END {print "disk", $2, $3, $4}'
+awk '{print "load", $1, $2, $3}' /proc/loadavg
 awk '{print "uptime", $1}' /proc/uptime
 awk -F: 'NR > 2 && $1 !~ /^ *lo *$/ {split($2,a," "); print "net", $1, a[1], a[9]}' /proc/net/dev
 printf 'kernel %s\n' "$(uname -sr)"
@@ -18,6 +22,8 @@ pub struct Snapshot {
     pub memory_available: u64,
     pub disk_total: u64,
     pub disk_used: u64,
+    pub disk_available: Option<u64>,
+    pub load: Option<[f64; 3]>,
     pub uptime: u64,
     pub network: BTreeMap<String, (u64, u64)>,
     pub kernel: String,
@@ -55,9 +61,26 @@ impl Snapshot {
                     sample.memory_total = number(total)?.saturating_mul(1024);
                     sample.memory_available = number(available)?.saturating_mul(1024);
                 }
-                ("disk", [total, used]) => {
+                ("disk", [total, used, available @ ..]) => {
                     sample.disk_total = number(total)?.saturating_mul(1024);
                     sample.disk_used = number(used)?.saturating_mul(1024);
+                    sample.disk_available = available
+                        .first()
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .map(|value| value.saturating_mul(1024));
+                }
+                ("load", [one, five, fifteen]) => {
+                    if let [Ok(one), Ok(five), Ok(fifteen)] =
+                        [one, five, fifteen].map(|value| value.parse::<f64>())
+                    {
+                        let average = [one, five, fifteen];
+                        if average
+                            .iter()
+                            .all(|value| value.is_finite() && *value >= 0.0)
+                        {
+                            sample.load = Some(average);
+                        }
+                    }
                 }
                 ("uptime", [s]) => sample.uptime = number(s.split('.').next().unwrap_or(s))?,
                 ("net", [name, receive, send]) => {
@@ -128,6 +151,88 @@ impl Metrics {
     }
 }
 
+#[derive(Default)]
+pub struct History(VecDeque<Sample>);
+
+pub struct Sample {
+    time: Instant,
+    disk_total: u64,
+    disk_used: u64,
+    pub cpu: Option<f64>,
+    pub memory: f64,
+    pub disk: f64,
+    pub receive: Option<f64>,
+    pub transmit: Option<f64>,
+}
+
+impl History {
+    pub fn push(&mut self, metrics: &Metrics) {
+        let data = &metrics.current;
+        self.0.push_back(Sample {
+            time: metrics.time,
+            disk_total: data.disk_total,
+            disk_used: data.disk_used,
+            cpu: metrics.cpu,
+            memory: data.memory_total.saturating_sub(data.memory_available) as f64
+                / data.memory_total as f64,
+            disk: data.disk_used as f64 / data.disk_total as f64,
+            receive: metrics.receive,
+            transmit: metrics.transmit,
+        });
+        while self.0.len() > 420
+            || self.0.front().is_some_and(|point| {
+                metrics.time.duration_since(point.time) > Duration::from_secs(20 * 60)
+            })
+        {
+            self.0.pop_front();
+        }
+    }
+
+    pub fn recent(&self) -> impl Iterator<Item = &Sample> {
+        let cutoff = self.0.back().map(|last| last.time);
+        self.0.iter().skip_while(move |point| {
+            cutoff.is_some_and(|time| time.duration_since(point.time) > Duration::from_secs(60))
+        })
+    }
+
+    pub fn disk_fill_estimate(&self, metrics: &Metrics) -> Option<Duration> {
+        let data = &metrics.current;
+        let available = data.disk_available?;
+        if self.0.len() < 30 || available == 0 {
+            return None;
+        }
+        let first = self.0.front()?;
+        let span = metrics.time.duration_since(first.time);
+        if span < Duration::from_secs(15 * 60)
+            || self
+                .0
+                .iter()
+                .any(|point| point.disk_total != data.disk_total)
+            || self
+                .0
+                .iter()
+                .zip(self.0.iter().skip(1))
+                .any(|(old, new)| new.time.duration_since(old.time) > Duration::from_secs(30))
+        {
+            return None;
+        }
+        // Require growth in both halves of the sample window.
+        let midpoint = self
+            .0
+            .iter()
+            .find(|point| point.time.duration_since(first.time) >= span / 2)?;
+        let growth = data.disk_used.checked_sub(first.disk_used)?;
+        if growth < 1024 * 1024
+            || midpoint.disk_used <= first.disk_used
+            || midpoint.disk_used >= data.disk_used
+        {
+            return None;
+        }
+        let seconds = available as f64 * span.as_secs_f64() / growth as f64;
+        (seconds <= 30.0 * 86400.0).then(|| Duration::from_secs_f64(seconds))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,7 +240,7 @@ mod tests {
 
     fn sample(cpu: u64, idle: u64, rx: u64, tx: u64) -> Snapshot {
         Snapshot::parse(&format!(
-            "cpu {cpu} 0 0 {idle} 0 0 0 0\nmem 2000 1500\ndisk 8000 1000\nuptime 123.75\nnet eth0 {rx} {tx}\nproc 42 30.1 0.9 process name\n",
+            "cpu {cpu} 0 0 {idle} 0 0 0 0\nmem 2000 1500\ndisk 8000 1000 6800\nload 0.42 0.88 1.21\nuptime 123.75\nnet eth0 {rx} {tx}\nproc 42 30.1 0.9 process name\n",
         )).unwrap()
     }
 
@@ -154,6 +259,43 @@ mod tests {
         assert_eq!(next.current.memory_total, 2_048_000);
         assert_eq!(next.current.processes[0].name, "process name");
         assert_eq!(next.current.uptime, 123);
+        assert_eq!(next.current.load, Some([0.42, 0.88, 1.21]));
+        assert_eq!(next.current.disk_available, Some(6800 * 1024));
+    }
+
+    #[test]
+    fn forecasts_disk_fill_only_after_sustained_continuous_growth() {
+        let start = Instant::now();
+        let mut history = History::default();
+        let mut latest = None;
+        for index in 0..=60 {
+            let mut snapshot = sample(100, 900, 0, 0);
+            snapshot.disk_used += index * 32 * 1024;
+            snapshot.disk_available = Some(5 * 1024 * 1024);
+            let metrics = Metrics::new(
+                snapshot,
+                start + Duration::from_secs(index * 15),
+                latest.as_ref(),
+            );
+            history.push(&metrics);
+            latest = Some(metrics);
+        }
+        let latest = latest.unwrap();
+        assert_eq!(
+            history.disk_fill_estimate(&latest),
+            Some(Duration::from_secs(2400))
+        );
+        assert_eq!(history.recent().count(), 5);
+
+        let mut snapshot = sample(100, 900, 0, 0);
+        snapshot.disk_used = latest.current.disk_used + 32 * 1024;
+        let after_gap = Metrics::new(
+            snapshot,
+            latest.time + Duration::from_secs(180),
+            Some(&latest),
+        );
+        history.push(&after_gap);
+        assert!(history.disk_fill_estimate(&after_gap).is_none());
     }
 
     #[test]

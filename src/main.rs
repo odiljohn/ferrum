@@ -6,14 +6,12 @@ mod terminal;
 mod view;
 mod workspace;
 
-use std::borrow::Cow;
-
 use anyhow::{Context, Result};
 use gpui::{
     App, AppContext, Application, Bounds, KeyBinding, Menu, MenuItem, TitlebarOptions,
-    WindowBounds, WindowOptions, actions, px, rgb, size,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, px, rgb, rgba, size,
 };
-use gpui_component::{Root, Theme, ThemeMode};
+use gpui_component::{Root, Theme, ThemeMode, TitleBar};
 use tokio::runtime::Builder;
 
 use crate::{store::Store, workspace::Workspace};
@@ -38,22 +36,13 @@ fn main() -> Result<()> {
     Application::new().run(move |cx: &mut App| {
         gpui_component::init(cx);
         Theme::change(ThemeMode::Dark, None, cx);
-        let fonts: [&[u8]; 4] = [
-            include_bytes!("../assets/fonts/Montserrat-Regular.ttf"),
-            include_bytes!("../assets/fonts/Montserrat-Medium.ttf"),
-            include_bytes!("../assets/fonts/Montserrat-SemiBold.ttf"),
-            include_bytes!("../assets/fonts/Montserrat-Bold.ttf"),
-        ];
-        let font_result = cx
-            .text_system()
-            .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect());
         let theme = Theme::global_mut(cx);
-        match font_result {
-            Ok(()) => theme.font_family = "Montserrat".into(),
-            Err(error) => tracing::warn!(%error, "Could not load Montserrat"),
-        }
-        theme.primary = rgb(0xa3eab7).into();
-        theme.primary_foreground = rgb(0x101714).into();
+        theme.font_family = ".SystemUIFont".into();
+        theme.primary = rgb(0x9abaff).into();
+        theme.primary_foreground = rgb(0x111722).into();
+        theme.primary_hover = rgb(0xb2cbff).into();
+        theme.primary_active = rgb(0x82a9fa).into();
+        theme.background = rgba(0x111722bf).into();
         cx.on_action(|_: &Quit, cx| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.set_menus(vec![Menu {
@@ -65,9 +54,10 @@ fn main() -> Result<()> {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(840.0), px(560.0))),
+            window_background: WindowBackgroundAppearance::Blurred,
             titlebar: Some(TitlebarOptions {
                 title: Some("Ferrum".into()),
-                ..Default::default()
+                ..TitleBar::title_bar_options()
             }),
             ..Default::default()
         };

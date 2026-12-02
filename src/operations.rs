@@ -19,9 +19,13 @@ pub struct Unit {
 }
 
 pub async fn services(session: &Session) -> Result<Vec<Unit>> {
-    let output = session.exec(
-        "LC_ALL=C systemctl list-units --type=service --all --plain --no-legend --no-pager --full",
-    ).await?;
+    list_services(session, "--all").await
+}
+
+async fn list_services(session: &Session, state: &str) -> Result<Vec<Unit>> {
+    let output = session.exec(&format!(
+        "LC_ALL=C systemctl list-units --type=service {state} --plain --no-legend --no-pager --full",
+    )).await?;
     Ok(output
         .lines()
         .filter_map(|line| {
@@ -37,6 +41,81 @@ pub async fn services(session: &Session) -> Result<Vec<Unit>> {
             })
         })
         .collect())
+}
+
+pub struct ServiceSummary {
+    pub running: usize,
+    pub failed: Vec<String>,
+}
+
+pub struct JournalEntry {
+    pub time: Option<i64>,
+    pub source: String,
+    pub text: String,
+    pub priority: Option<u8>,
+}
+
+pub struct OverviewDetails {
+    pub services: Result<ServiceSummary>,
+    pub docker: Result<usize>,
+    pub journal: Result<Vec<JournalEntry>>,
+}
+
+pub async fn overview_details(session: &Session) -> OverviewDetails {
+    let (services, docker, journal) = tokio::join!(
+        list_services(session, "--state=running,failed"),
+        session.exec("docker ps --filter status=running --format '{{.ID}}'"),
+        session.exec("journalctl --no-pager --quiet -n 6 -o json --output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,SYSLOG_IDENTIFIER"),
+    );
+    OverviewDetails {
+        services: services.map(|units| ServiceSummary {
+            running: units.iter().filter(|unit| unit.state == "running").count(),
+            failed: units
+                .into_iter()
+                .filter(|unit| unit.state == "failed")
+                .map(|unit| unit.name)
+                .collect(),
+        }),
+        docker: docker.map(|output| {
+            output
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .count()
+        }),
+        journal: journal.map(|output| {
+            output
+                .lines()
+                .rev()
+                .filter_map(|line| {
+                    let json: serde_json::Value = serde_json::from_str(line).ok()?;
+                    Some(JournalEntry {
+                        time: json["__REALTIME_TIMESTAMP"]
+                            .as_str()
+                            .and_then(|value| value.parse::<i64>().ok())
+                            .map(|micros| micros / 1_000_000),
+                        source: json["SYSLOG_IDENTIFIER"]
+                            .as_str()
+                            .or_else(|| json["_SYSTEMD_UNIT"].as_str())
+                            .unwrap_or("journal")
+                            .chars()
+                            .take(60)
+                            .collect(),
+                        text: json["MESSAGE"]
+                            .as_str()?
+                            .split_whitespace()
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            .chars()
+                            .take(300)
+                            .collect(),
+                        priority: json["PRIORITY"]
+                            .as_str()
+                            .and_then(|value| value.parse().ok()),
+                    })
+                })
+                .collect()
+        }),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

@@ -1,8 +1,12 @@
+mod overview;
+
+use std::sync::{Arc, LazyLock};
+
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use gpui_component::{
-    Disableable,
+    Disableable, TITLE_BAR_HEIGHT, TitleBar,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
 };
@@ -11,22 +15,42 @@ use crate::{
     operations::{self, Docker},
     ssh::quote,
     terminal::Viewport,
-    workspace::{Action, Page, ProfileForm, Workspace, set, text},
+    workspace::{Action, Page, ProfileForm, ServerStatus, Workspace, set, text},
 };
 
-const BACK: u32 = 0x101714;
-const SIDEBAR: u32 = 0x131c17;
-const SURFACE: u32 = 0x17211b;
-const RAISED: u32 = 0x1c2a22;
-const BORDER: u32 = 0x2a3b31;
-const TEXT: u32 = 0xe7f0e9;
-const MUTED: u32 = 0x9eafa3;
-const FAINT: u32 = 0x84998a;
-const GREEN: u32 = 0xa3eab7;
+const BACK: u32 = 0x101319;
+const SIDEBAR: u32 = 0x141821;
+const SURFACE: u32 = 0x191e28;
+const RAISED: u32 = 0x222b3a;
+const BORDER: u32 = 0x293241;
+const TEXT: u32 = 0xe6ecf6;
+const MUTED: u32 = 0xaab7cb;
+const FAINT: u32 = 0x8391a7;
+const GREEN: u32 = 0x79d6a7;
+const BLUE: u32 = 0x8fb5ff;
+const ACTIVE: u32 = 0x20334e;
 const DEEP_GREEN: u32 = 0x183829;
-const YELLOW: u32 = 0xe8c97c;
-const RED: u32 = 0xf7a7a2;
+const YELLOW: u32 = 0xe6bc72;
+const RED: u32 = 0xf29299;
 const MONO: &str = "Menlo";
+const GLASS_EDGE: u32 = 0xbcd3eb24;
+const GLASS_TEXT: u32 = 0xbdc9d9;
+const WINDOW_BUTTON_SPACE: Pixels = px(80.0);
+
+fn header_material() -> Background {
+    linear_gradient(
+        110.0,
+        linear_color_stop(rgba(0x354b5e73), 0.0),
+        linear_color_stop(rgba(0x1723318f), 1.0),
+    )
+}
+
+static FERRUM_MARK: LazyLock<Arc<Image>> = LazyLock::new(|| {
+    Arc::new(Image::from_bytes(
+        ImageFormat::Png,
+        include_bytes!("../assets/brand/ferrum-mark.png").to_vec(),
+    ))
+});
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -36,13 +60,15 @@ impl Render for Workspace {
             self.profile_form(form, cx)
         } else if self.profile().is_none() {
             self.welcome(cx)
+        } else if self.page == Page::Overview {
+            self.overview(cx)
         } else if self.page == Page::Deployments {
             self.deployments(cx)
         } else if self.session.is_none() {
             self.offline(cx)
         } else {
             match self.page {
-                Page::Overview => self.overview(),
+                Page::Overview => self.overview(cx),
                 Page::Services => self.services(cx),
                 Page::Docker => self.docker_view(cx),
                 Page::Files => self.files(cx),
@@ -51,11 +77,11 @@ impl Render for Workspace {
                 Page::Deployments => self.deployments(cx),
             }
         };
-        let mut pane = col().flex_1().min_w_0().min_h_0().child(self.header(cx));
+        let mut content = col().flex_1().min_h_0().bg(rgb(BACK));
         if let Some(error) = &self.error {
-            pane = pane.child(self.banner(error, true, cx));
+            content = content.child(self.banner(error, true, cx));
         } else if let Some(notice) = &self.notice {
-            pane = pane.child(self.banner(notice, false, cx));
+            content = content.child(self.banner(notice, false, cx));
         }
         let viewport = if self.page == Page::Terminal
             && self.session.is_some()
@@ -67,13 +93,37 @@ impl Render for Workspace {
             div().id("viewport").flex_1().min_h_0().overflow_y_scroll()
         };
 
-        row()
+        col()
             .size_full()
-            .bg(rgb(BACK))
             .text_color(rgb(TEXT))
             .text_size(px(13.0))
-            .child(self.sidebar(cx))
-            .child(pane.child(viewport.child(body)))
+            .child(
+                TitleBar::new()
+                    .bg(header_material())
+                    .border_color(rgba(GLASS_EDGE))
+                    .pl(WINDOW_BUTTON_SPACE)
+                    .pr(WINDOW_BUTTON_SPACE)
+                    .child(
+                        row()
+                            .size_full()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(GLASS_TEXT))
+                            .child("Ferrum"),
+                    ),
+            )
+            .child(
+                row().flex_1().min_h_0().child(self.sidebar(cx)).child(
+                    col()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(self.header(cx))
+                        .child(content.child(viewport.child(body))),
+                ),
+            )
     }
 }
 
@@ -81,26 +131,14 @@ impl Workspace {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let locked = self.locked();
         let brand = row()
-            .gap_3()
+            .gap_2()
             .items_center()
-            .px_4()
-            .h(px(67.0))
+            .px_3()
+            .h(px(52.0))
+            .child(img(Arc::clone(&FERRUM_MARK)).size(px(24.0)).flex_shrink_0())
             .child(
                 div()
-                    .size(px(30.0))
-                    .rounded_md()
-                    .bg(rgb(GREEN))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(BACK))
-                    .text_size(px(18.0))
-                    .child("F"),
-            )
-            .child(
-                div()
-                    .text_size(px(19.0))
+                    .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Ferrum"),
             );
@@ -113,103 +151,105 @@ impl Workspace {
                 if !profile.group.is_empty() {
                     profiles = profiles.child(
                         div()
-                            .mt_2()
                             .px_2()
-                            .text_size(px(11.0))
+                            .mt_1()
+                            .text_size(px(10.0))
                             .text_color(rgb(FAINT))
+                            .overflow_hidden()
+                            .text_ellipsis()
                             .child(profile.group.clone()),
                     );
                 }
             }
             let selected = self.selected.as_ref() == Some(&profile.id);
             let id = profile.id.clone();
-            let connected = selected && self.session.is_some();
+            let (label, color) = status_style(self.server_status(profile));
             profiles = profiles.child(
                 row()
                     .id(SharedString::from(format!("server-{}", profile.id)))
                     .w_full()
+                    .min_w_0()
+                    .h(px(31.0))
                     .rounded_md()
                     .px_2()
-                    .py_2()
                     .gap_2()
                     .items_center()
-                    .bg(rgb(if selected { RAISED } else { SIDEBAR }))
-                    .hover(|s| s.bg(rgb(RAISED)))
+                    .bg(rgb(if selected { ACTIVE } else { SIDEBAR }))
+                    .hover(|el| el.bg(rgb(if selected { ACTIVE } else { RAISED })))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.select_profile(id.clone(), window, cx)
                     }))
-                    .child(dot(if connected { GREEN } else { FAINT }))
+                    .child(dot(color))
                     .child(
-                        col()
+                        div()
+                            .flex_1()
                             .min_w_0()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(profile.name.clone()),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(rgb(MUTED))
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(profile.host.clone()),
-                            ),
+                            .text_ellipsis()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_size(px(11.0))
+                            .child(profile.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(9.0))
+                            .text_color(rgb(color))
+                            .child(label),
                     ),
             );
         }
 
-        let mut navigation = col().gap_1();
-        for page in Page::ALL {
-            let current = self.page == page;
-            let enabled = self.profile().is_some()
-                && !locked
+        let enabled = self.profile().is_some()
+            && !locked
+            && self.form.is_none()
+            && self.confirmation.is_none();
+        let navigation = col().gap_1().children(Page::ALL.into_iter().map(|page| {
+            let active = self.profile().is_some()
+                && self.page == page
                 && self.form.is_none()
                 && self.confirmation.is_none();
-            navigation = navigation.child(
-                row()
-                    .id(page.label())
-                    .w_full()
-                    .h(px(35.0))
-                    .px_2()
-                    .gap_2()
-                    .items_center()
-                    .rounded_md()
-                    .bg(rgb(if current { DEEP_GREEN } else { SIDEBAR }))
-                    .text_color(rgb(if current {
-                        GREEN
-                    } else if enabled {
-                        TEXT
-                    } else {
-                        FAINT
-                    }))
-                    .when(enabled, |el| {
-                        el.cursor_pointer().hover(|s| s.bg(rgb(RAISED)))
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if enabled {
-                            this.navigate(page, window, cx);
-                        }
-                    }))
-                    .child(
-                        div()
-                            .w(px(23.0))
-                            .text_size(px(14.0))
-                            .font_family(MONO)
-                            .text_color(rgb(if current { GREEN } else { FAINT }))
-                            .child(page.icon()),
-                    )
-                    .child(page.label())
-                    .when(current, |el| el.child(div().ml_auto().child(dot(GREEN)))),
-            );
-        }
-
+            row()
+                .id(page.label())
+                .w_full()
+                .h(px(29.0))
+                .px_2()
+                .gap_2()
+                .items_center()
+                .rounded_md()
+                .bg(rgb(if active { ACTIVE } else { SIDEBAR }))
+                .text_color(rgb(if active {
+                    BLUE
+                } else if enabled {
+                    MUTED
+                } else {
+                    FAINT
+                }))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .hover(move |style| style.bg(rgb(if active { ACTIVE } else { RAISED })))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if enabled {
+                        this.navigate(page, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(18.0))
+                        .font_family(MONO)
+                        .text_size(px(12.0))
+                        .child(page.icon()),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(page.label()),
+                )
+        }));
         col()
-            .w(px(218.0))
+            .w(px(180.0))
             .flex_shrink_0()
             .h_full()
             .border_r_1()
@@ -222,34 +262,39 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .px_3()
-                    .pb_4()
-                    .gap_4()
+                    .px_2()
+                    .pb_3()
+                    .gap_3()
                     .child(
                         col()
-                            .gap_2()
+                            .gap_1()
                             .child(
                                 row()
-                                    .px_2()
+                                    .pl_2()
                                     .items_center()
                                     .justify_between()
                                     .child(kicker("SERVERS"))
-                                    .child(control(
-                                        "add-server",
-                                        "+",
-                                        Kind::Ghost,
-                                        locked || self.connecting || self.confirmation.is_some(),
-                                        cx.listener(|this, _, w, cx| {
-                                            this.open_profile(false, w, cx)
-                                        }),
-                                    )),
+                                    .child(
+                                        control(
+                                            "add-server",
+                                            "+",
+                                            Kind::Ghost,
+                                            locked
+                                                || self.connecting
+                                                || self.confirmation.is_some(),
+                                            cx.listener(|this, _, w, cx| {
+                                                this.open_profile(false, w, cx)
+                                            }),
+                                        )
+                                        .tooltip("Add server"),
+                                    ),
                             )
                             .when(self.profiles.is_empty(), |el| {
                                 el.child(
                                     div()
                                         .px_2()
+                                        .text_size(px(11.0))
                                         .text_color(rgb(FAINT))
-                                        .text_size(px(12.0))
                                         .child("No saved servers"),
                                 )
                             })
@@ -265,17 +310,18 @@ impl Workspace {
             )
             .child(
                 row()
-                    .gap_2()
                     .items_center()
-                    .p_4()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
                     .border_t_1()
                     .border_color(rgb(BORDER))
                     .child(dot(if self.session.is_some() { GREEN } else { FAINT }))
-                    .child(div().text_color(rgb(MUTED)).text_size(px(11.0)).child(
+                    .child(div().text_color(rgb(MUTED)).text_size(px(10.0)).child(
                         if self.session.is_some() {
-                            "SSH connected"
+                            "1 active SSH session"
                         } else {
-                            "Local workspace"
+                            "No active sessions"
                         },
                     )),
             )
@@ -283,48 +329,115 @@ impl Workspace {
 
     fn header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let profile = self.profile();
-        let selected = profile
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Servers".into());
-        let status = if self.connecting {
-            "Connecting"
-        } else if self.session.is_some() {
-            "Connected"
-        } else {
-            "Offline"
-        };
-        let status_color = if self.connecting {
-            YELLOW
-        } else if self.session.is_some() {
-            GREEN
-        } else {
-            FAINT
-        };
-        let mut right = row().items_center().gap_2();
-        if profile.is_some() && self.form.is_none() && self.confirmation.is_none() {
-            right = right
+        let panel_open = self.form.is_some() || self.confirmation.is_some();
+        let mut identity = col().gap_1().flex_1().min_w_0().overflow_hidden();
+        let mut actions = row().items_center().gap_2().flex_shrink_0();
+        if let Some(profile) = profile.filter(|_| !panel_open) {
+            let status = self.server_status(profile);
+            let (label, color) = status_style(status);
+            let color = if status == ServerStatus::Offline {
+                GLASS_TEXT
+            } else {
+                color
+            };
+            identity = identity.child(
+                row()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(profile.name.clone()),
+                    )
+                    .child(pill(label, color))
+                    .when(!profile.group.is_empty(), |el| {
+                        el.child(
+                            pill(profile.group.clone(), BLUE)
+                                .max_w(px(116.0))
+                                .overflow_hidden(),
+                        )
+                    }),
+            );
+            let auth = if profile.key_path.is_empty() {
+                "Password"
+            } else {
+                "SSH key"
+            };
+            let verified = if self.session.is_some() {
+                "Host key verified"
+            } else if profile.fingerprint.is_empty() {
+                "Host key pending"
+            } else {
+                "Trusted host key saved"
+            };
+            identity = identity.child(
+                row()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(11.0))
+                    .text_color(rgb(GLASS_TEXT))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{}@{}", profile.user, profile.host)),
+                    )
+                    .children(
+                        [
+                            format!("Port {}", profile.port),
+                            auth.into(),
+                            verified.into(),
+                        ]
+                        .into_iter()
+                        .map(|detail| {
+                            row()
+                                .items_center()
+                                .gap_2()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(div().text_color(rgb(GLASS_TEXT)).child("·"))
+                                .child(detail)
+                        }),
+                    ),
+            );
+            actions = actions
                 .child(
-                    row()
-                        .items_center()
-                        .gap_2()
-                        .mr_2()
-                        .child(dot(status_color))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .text_color(rgb(MUTED))
-                                .child(status),
-                        ),
+                    control(
+                        "profile-settings",
+                        "Edit",
+                        Kind::Ghost,
+                        self.locked() || self.connecting,
+                        cx.listener(|this, _, w, cx| this.open_profile(true, w, cx)),
+                    )
+                    .tooltip("Edit server"),
                 )
-                .child(control(
-                    "profile-settings",
-                    "Edit server",
-                    Kind::Ghost,
-                    self.locked() || self.connecting,
-                    cx.listener(|this, _, w, cx| this.open_profile(true, w, cx)),
-                ));
+                .when(self.session.is_some(), |el| {
+                    el.child(control(
+                        "quick-terminal",
+                        "Terminal",
+                        Kind::Secondary,
+                        self.locked(),
+                        cx.listener(|this, _, window, cx| {
+                            this.navigate(Page::Terminal, window, cx);
+                            if this.shells.is_empty() {
+                                this.open_shell(this.terminal_viewport(window), window, cx);
+                            } else {
+                                this.terminal_focus.focus(window);
+                            }
+                        }),
+                    ))
+                });
             if self.session.is_some() || self.connecting {
-                right = right.child(control(
+                actions = actions.child(control(
                     "disconnect",
                     if self.connecting {
                         "Cancel"
@@ -341,63 +454,58 @@ impl Workspace {
                     }),
                 ));
             } else {
-                right = right.child(control(
+                let reconnect = status == ServerStatus::Failed
+                    || self.activity().is_some_and(|a| a.last_ssh.is_some());
+                actions = actions.child(control(
                     "connect",
-                    "Connect",
+                    if reconnect { "Reconnect" } else { "Connect" },
                     Kind::Primary,
                     self.locked(),
                     cx.listener(|this, _, w, cx| this.connect(w, cx)),
                 ));
             }
+        } else {
+            let label = if matches!(
+                self.confirmation.as_ref().map(|c| &c.action),
+                Some(Action::TrustHost(..) | Action::ForgetHost(_))
+            ) {
+                "SSH host key"
+            } else if panel_open {
+                "Server profile"
+            } else {
+                "Servers"
+            };
+            identity = identity.child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(15.0))
+                    .child(label),
+            );
         }
         row()
-            .h(px(67.0))
+            .w_full()
+            .h(px(64.0))
             .flex_shrink_0()
+            .bg(header_material())
             .border_b_1()
-            .border_color(rgb(BORDER))
-            .px_7()
+            .border_color(rgba(GLASS_EDGE))
+            .px_5()
+            .gap_2()
             .items_center()
-            .justify_between()
-            .child(
-                row()
-                    .gap_3()
-                    .items_center()
-                    .min_w_0()
-                    .when(self.can_go_back(), |el| {
-                        el.child(
-                            control(
-                                "back",
-                                "←",
-                                Kind::Ghost,
-                                self.locked(),
-                                cx.listener(|this, _, window, cx| this.go_back(window, cx)),
-                            )
-                            .tooltip("Go back"),
-                        )
-                    })
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .text_size(px(12.0))
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(selected),
+            .when(self.can_go_back(), |el| {
+                el.child(
+                    control(
+                        "back",
+                        "←",
+                        Kind::Ghost,
+                        self.locked(),
+                        cx.listener(|this, _, window, cx| this.go_back(window, cx)),
                     )
-                    .child(div().text_color(rgb(FAINT)).child("/"))
-                    .child(div().font_weight(FontWeight::MEDIUM).child(
-                        if matches!(
-                            self.confirmation.as_ref().map(|c| &c.action),
-                            Some(Action::TrustHost(..) | Action::ForgetHost(_))
-                        ) {
-                            "SSH host key"
-                        } else if self.form.is_some() {
-                            "Server profile"
-                        } else {
-                            self.page.label()
-                        },
-                    )),
-            )
-            .child(right.flex_shrink_0())
+                    .tooltip("Go back"),
+                )
+            })
+            .child(identity)
+            .child(actions)
     }
 
     fn banner(&self, message: &str, error: bool, cx: &mut Context<Self>) -> impl IntoElement {
@@ -438,88 +546,52 @@ impl Workspace {
     }
 
     fn welcome(&self, cx: &mut Context<Self>) -> Div {
-        section("Overview", "Connect a Linux server to get started.")
-            .child(
-                card()
-                    .min_h(px(260.0))
-                    .p_7()
-                    .justify_center()
-                    .items_center()
-                    .gap_4()
-                    .child(server_mark())
-                    .child(
-                        div()
-                            .text_size(px(23.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Add your first server"),
-                    )
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child("Connect directly using SSH. Keep server profiles on this Mac."),
-                    )
-                    .child(control(
-                        "welcome-add",
-                        "+  Add server",
-                        Kind::Primary,
-                        self.locked(),
-                        cx.listener(|this, _, window, cx| this.open_profile(false, window, cx)),
-                    )),
-            )
-            .child(self.metric_cards())
+        section("Servers", "Connect a Linux server over SSH.").child(
+            card()
+                .p_4()
+                .gap_2()
+                .child(subtitle("Add your first server"))
+                .child(row().child(control(
+                    "welcome-add",
+                    "+ Add server",
+                    Kind::Primary,
+                    self.locked(),
+                    cx.listener(|this, _, window, cx| this.open_profile(false, window, cx)),
+                ))),
+        )
     }
 
     fn offline(&self, cx: &mut Context<Self>) -> Div {
         let Some(profile) = self.profile() else {
             return self.welcome(cx);
         };
-        section(self.page.label(), self.page.description())
-            .child(
-                card()
-                    .p_7()
-                    .min_h(px(245.0))
-                    .justify_center()
-                    .items_center()
-                    .gap_4()
-                    .child(server_mark())
-                    .child(
-                        div()
-                            .text_size(px(22.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if self.connecting {
-                                "Opening SSH session".to_owned()
-                            } else {
-                                format!("Connect to {}", profile.name)
-                            }),
-                    )
-                    .child(mono().child(format!(
-                        "{}@{}  ·  port {}",
-                        profile.user, profile.host, profile.port
-                    )))
-                    .child(control(
-                        "offline-connect",
-                        if self.connecting {
-                            "Connecting…"
-                        } else {
-                            "Connect to server"
-                        },
-                        Kind::Primary,
-                        self.connecting || self.locked(),
-                        cx.listener(|this, _, w, cx| this.connect(w, cx)),
-                    )),
-            )
-            .when(self.page == Page::Overview, |el| {
-                el.child(self.metric_cards())
-            })
+        section(self.page.label(), self.page.description()).child(
+            card()
+                .p_4()
+                .gap_1()
+                .child(subtitle(if self.connecting {
+                    "Opening SSH session".to_owned()
+                } else {
+                    format!("Connect to {}", profile.name)
+                }))
+                .child(
+                    div()
+                        .text_color(rgb(MUTED))
+                        .child("Use the connection controls above to access this workspace."),
+                ),
+        )
     }
 
     fn profile_form(&self, form: &ProfileForm, cx: &mut Context<Self>) -> Div {
         let locked = self.locked();
         let editing = form.id.is_some();
         let connection = card().p_5().gap_3()
-            .child(field("Host or IP address", &form.address, locked))
+            .child(row().gap_3()
+                .child(field("Server name (optional)", &form.name, locked))
+                .child(field("Host or IP address", &form.address, locked)))
             .child(div().text_size(px(12.0)).text_color(rgb(MUTED))
-                .child("Use user@host for a different SSH username, or host:port for a custom port. A bare host uses your Mac username."));
+                .child("Use user@host for a different SSH username, or host:port for a custom port. A bare host uses your Mac username."))
+            .child(field("Description (optional)", &form.description, locked));
 
         let mut authentication = card()
             .p_5()
@@ -590,9 +662,7 @@ impl Workspace {
                 }))))
             .when(form.show_options, |el| {
                 el.child(card().p_5().gap_3()
-                    .child(row().gap_3()
-                        .child(field("Server name (optional)", &form.name, locked))
-                        .child(field("Group (optional)", &form.group, locked)))
+                    .child(field("Group (optional)", &form.group, locked))
                     .when_some(profile.clone().filter(|profile| !profile.fingerprint.is_empty()), |el, profile| {
                         el.child(row().child(control("forget-host-key", "Forget trusted host key", Kind::Ghost,
                             locked, cx.listener(move |this, _, _, cx| this.confirm(
@@ -735,177 +805,6 @@ impl Workspace {
                         )),
                 ),
         )
-    }
-
-    fn overview(&self) -> Div {
-        let snapshot = self.metrics.as_ref().map(|m| &m.current);
-        let overview = section("Overview", self.page.description()).child(self.metric_cards());
-        let points = self.history.len();
-        let activity = card()
-            .p_5()
-            .gap_4()
-            .flex_1()
-            .min_w_0()
-            .child(
-                row()
-                    .items_center()
-                    .justify_between()
-                    .child(subtitle("CPU history"))
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .text_size(px(11.0))
-                            .child("Every 3 sec"),
-                    ),
-            )
-            .child(
-                row()
-                    .h(px(100.0))
-                    .items_end()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .children(
-                        std::iter::repeat_n(None, 36 - points)
-                            .chain(self.history.iter().copied().map(Some))
-                            .map(|value| {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .rounded_sm()
-                                    .h(px(value.map_or(2.0, |v| (v * 98.0).max(2.0)) as f32))
-                                    .bg(rgb(if value.is_some() { GREEN } else { BORDER }))
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .text_color(rgb(FAINT))
-                    .text_size(px(11.0))
-                    .child(if points == 0 {
-                        "Waiting for a second sample"
-                    } else {
-                        "Most recent sample at right"
-                    }),
-            );
-        let system = card()
-            .p_5()
-            .gap_4()
-            .min_w(px(205.0))
-            .child(subtitle("System"))
-            .child(kv(
-                "Kernel",
-                snapshot
-                    .map(|s| s.kernel.as_str())
-                    .unwrap_or("—")
-                    .to_owned(),
-            ))
-            .child(kv(
-                "Uptime",
-                snapshot.map_or_else(|| "—".into(), |s| uptime(s.uptime)),
-            ))
-            .child(kv("Root filesystem", "/".into()));
-        let processes = card()
-            .gap_0()
-            .child(div().px_5().py_4().child(subtitle("Top processes")))
-            .child(table_row(
-                true,
-                [
-                    ("PID", 0.6),
-                    ("Process", 2.5),
-                    ("CPU %", 0.8),
-                    ("RAM %", 0.8),
-                ],
-            ))
-            .when_some(snapshot, |el, s| {
-                el.children(s.processes.iter().map(|p| {
-                    table_row(
-                        false,
-                        [
-                            (p.pid.clone(), 0.6),
-                            (p.name.clone(), 2.5),
-                            (p.cpu.clone(), 0.8),
-                            (p.memory.clone(), 0.8),
-                        ],
-                    )
-                }))
-            })
-            .when(snapshot.is_none_or(|s| s.processes.is_empty()), |el| {
-                el.child(empty("No process data yet"))
-            });
-        overview
-            .when_some(self.metrics_error.clone(), |el, error| {
-                el.child(div().text_color(rgb(RED)).child(error))
-            })
-            .child(row().gap_3().child(activity).child(system))
-            .child(processes)
-    }
-
-    fn metric_cards(&self) -> Div {
-        let metrics = self.metrics.as_ref();
-        let snapshot = metrics.map(|m| &m.current);
-        let cpu = metrics.and_then(|m| m.cpu);
-        let memory = snapshot.map(|s| {
-            fraction(
-                s.memory_total.saturating_sub(s.memory_available),
-                s.memory_total,
-            )
-        });
-        let disk = snapshot.map(|s| fraction(s.disk_used, s.disk_total));
-        let receive = metrics
-            .and_then(|m| m.receive)
-            .map_or_else(|| "—".into(), speed);
-        let transmit = metrics
-            .and_then(|m| m.transmit)
-            .map_or_else(|| "—".into(), speed);
-        row()
-            .gap_3()
-            .child(metric(
-                "CPU",
-                percent(cpu),
-                "Total utilization".into(),
-                cpu,
-                GREEN,
-            ))
-            .child(metric(
-                "Memory",
-                percent(memory),
-                snapshot.map_or_else(
-                    || "RAM".into(),
-                    |s| {
-                        format!(
-                            "{} / {}",
-                            bytes(s.memory_total.saturating_sub(s.memory_available) as f64),
-                            bytes(s.memory_total as f64)
-                        )
-                    },
-                ),
-                memory,
-                0x84d5c5,
-            ))
-            .child(metric(
-                "Disk",
-                percent(disk),
-                snapshot.map_or_else(
-                    || "Root filesystem".into(),
-                    |s| {
-                        format!(
-                            "{} / {}",
-                            bytes(s.disk_used as f64),
-                            bytes(s.disk_total as f64)
-                        )
-                    },
-                ),
-                disk,
-                YELLOW,
-            ))
-            .child(metric(
-                "Network",
-                format!("↓ {receive}"),
-                format!("↑ {transmit}"),
-                None,
-                GREEN,
-            ))
     }
 
     fn services(&self, cx: &mut Context<Self>) -> Div {
@@ -1423,17 +1322,21 @@ impl Workspace {
             )
     }
 
-    fn terminal_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn terminal_viewport(&self, window: &Window) -> Viewport {
         let bounds = window.viewport_size();
         let banner = if self.error.is_some() || self.notice.is_some() {
-            78.0
+            70.0
         } else {
             0.0
         };
-        let viewport = Viewport::fit(
-            f32::from(bounds.width) - 310.0,
-            f32::from(bounds.height) - 210.0 - banner,
-        );
+        Viewport::fit(
+            f32::from(bounds.width) - 248.0,
+            f32::from(bounds.height - TITLE_BAR_HEIGHT) - 188.0 - banner,
+        )
+    }
+
+    fn terminal_view(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let viewport = self.terminal_viewport(window);
         let mut tabs = row().gap_2().flex_wrap();
         for shell in &self.shells {
             let id = shell.id;
@@ -1706,7 +1609,7 @@ fn section(title: &'static str, description: &'static str) -> Div {
             .pb_1()
             .child(
                 div()
-                    .text_size(px(31.0))
+                    .text_size(px(20.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
@@ -1758,40 +1661,27 @@ fn empty(message: &'static str) -> Div {
     div().p_5().text_color(rgb(MUTED)).child(message)
 }
 
-fn server_mark() -> Div {
-    col()
-        .p_2()
-        .gap_1()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(DEEP_GREEN))
-        .children([GREEN, 0x5c8e70, 0x5c8e70].into_iter().map(|status| {
-            row()
-                .gap_1()
-                .items_center()
-                .h(px(11.0))
-                .w(px(37.0))
-                .px_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(rgb(0x395746))
-                .bg(rgb(SURFACE))
-                .child(dot(status))
-                .child(div().ml_auto().w(px(9.0)).h(px(2.0)).bg(rgb(BORDER)))
-        }))
+fn status_style(status: ServerStatus) -> (&'static str, u32) {
+    match status {
+        ServerStatus::Online => ("Online", GREEN),
+        ServerStatus::Offline => ("Offline", FAINT),
+        ServerStatus::Connecting => ("Connecting", YELLOW),
+        ServerStatus::Failed => ("SSH error", RED),
+    }
 }
 
-fn kv(label: &'static str, value: String) -> Div {
-    col()
-        .gap_1()
-        .child(
-            div()
-                .text_size(px(11.0))
-                .text_color(rgb(MUTED))
-                .child(label),
-        )
-        .child(div().font_weight(FontWeight::MEDIUM).child(value))
+fn pill(label: impl Into<SharedString>, color: u32) -> Div {
+    div()
+        .px_2()
+        .py_0p5()
+        .rounded_full()
+        .bg(rgba((color << 8) | 0x1f))
+        .text_color(rgb(color))
+        .text_size(px(10.0))
+        .font_weight(FontWeight::MEDIUM)
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .child(label.into())
 }
 
 fn table_row<T: Into<SharedString>, const N: usize>(header: bool, values: [(T, f32); N]) -> Div {
@@ -1814,69 +1704,6 @@ fn table_row<T: Into<SharedString>, const N: usize>(header: bool, values: [(T, f
         }))
 }
 
-fn metric(label: &'static str, value: String, detail: String, rate: Option<f64>, tint: u32) -> Div {
-    card()
-        .flex_1()
-        .min_w_0()
-        .p_4()
-        .gap_2()
-        .child(
-            row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_color(rgb(MUTED))
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label),
-                )
-                .child(dot(
-                    if rate.is_some() || (label == "Network" && value != "↓ —") {
-                        tint
-                    } else {
-                        BORDER
-                    },
-                )),
-        )
-        .child(
-            div()
-                .text_size(px(if label == "Network" { 21.0 } else { 26.0 }))
-                .font_weight(FontWeight::SEMIBOLD)
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(value),
-        )
-        .child(
-            div()
-                .text_color(rgb(FAINT))
-                .text_size(px(11.0))
-                .overflow_hidden()
-                .text_ellipsis()
-                .child(detail),
-        )
-        .child(
-            div()
-                .h(px(3.0))
-                .bg(rgb(BORDER))
-                .rounded_full()
-                .overflow_hidden()
-                .child(
-                    div()
-                        .h_full()
-                        .rounded_full()
-                        .w(relative(rate.unwrap_or_default() as f32))
-                        .bg(rgb(tint)),
-                ),
-        )
-}
-
-fn fraction(used: u64, total: u64) -> f64 {
-    (used as f64 / total as f64).clamp(0.0, 1.0)
-}
-fn percent(value: Option<f64>) -> String {
-    value.map_or_else(|| "—".into(), |v| format!("{:.0}%", v * 100.0))
-}
 fn bytes(value: f64) -> String {
     for (limit, unit) in [
         (1024_f64.powi(4), "TiB"),

@@ -1,4 +1,10 @@
-use std::{env, fs, os::unix::fs::DirBuilderExt, path::PathBuf};
+use std::{
+    collections::HashMap,
+    env, fs,
+    os::unix::fs::DirBuilderExt,
+    path::PathBuf,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -15,6 +21,7 @@ const KEYCHAIN_SERVICE: &str = "app.ferrum.ssh";
 pub struct Profile {
     pub id: String,
     pub name: String,
+    pub description: String,
     pub group: String,
     pub host: String,
     pub port: u16,
@@ -47,6 +54,24 @@ pub struct Recipe {
     pub restart: String,
 }
 
+#[derive(Clone, Default)]
+pub struct Activity {
+    pub last_ssh: Option<i64>,
+    pub last_deployment: Option<(i64, bool)>,
+}
+
+pub enum ActivityEvent {
+    SshConnected(i64),
+    Deployment(i64, bool),
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64
+}
+
 pub struct Store(Connection);
 
 impl Store {
@@ -73,24 +98,35 @@ impl Store {
                 username TEXT NOT NULL, fingerprint TEXT NOT NULL, key_path TEXT NOT NULL,
                 credential_id TEXT
              );
+             CREATE TABLE IF NOT EXISTS profile_descriptions (
+                profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                description TEXT NOT NULL
+             );
              CREATE TABLE IF NOT EXISTS recipes (
                 profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
                 payload TEXT NOT NULL
              );
-             CREATE TABLE IF NOT EXISTS retired_credentials (id TEXT PRIMARY KEY);",
+             CREATE TABLE IF NOT EXISTS retired_credentials (id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS server_activity (
+                profile_id TEXT PRIMARY KEY REFERENCES profiles(id) ON DELETE CASCADE,
+                last_ssh INTEGER, last_deployment INTEGER, deployment_succeeded INTEGER
+             );",
         )?;
         Ok(Self(db))
     }
 
     pub fn profiles(&self) -> Result<Vec<Profile>> {
         let mut stmt = self.0.prepare(
-            "SELECT id, name, group_name, host, port, username, fingerprint, key_path, credential_id
-             FROM profiles ORDER BY group_name COLLATE NOCASE, name COLLATE NOCASE, id",
+            "SELECT p.id, p.name, p.group_name, p.host, p.port, p.username, p.fingerprint,
+                    p.key_path, p.credential_id, COALESCE(d.description, '')
+             FROM profiles p LEFT JOIN profile_descriptions d ON d.profile_id = p.id
+             ORDER BY p.group_name COLLATE NOCASE, p.name COLLATE NOCASE, p.id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok(Profile {
                 id: row.get(0)?,
                 name: row.get(1)?,
+                description: row.get(9)?,
                 group: row.get(2)?,
                 host: row.get(3)?,
                 port: row.get(4)?,
@@ -133,6 +169,11 @@ impl Store {
             )?;
         }
         tx.execute(
+            "DELETE FROM server_activity WHERE profile_id IN
+             (SELECT id FROM profiles WHERE id = ?1 AND (host <> ?2 OR port <> ?3))",
+            params![profile.id, profile.host, profile.port],
+        )?;
+        tx.execute(
             "INSERT INTO profiles VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
              ON CONFLICT(id) DO UPDATE SET name=excluded.name, group_name=excluded.group_name,
              host=excluded.host, port=excluded.port, username=excluded.username,
@@ -151,6 +192,11 @@ impl Store {
                 profile.key_path,
                 new_id
             ],
+        )?;
+        tx.execute(
+            "INSERT INTO profile_descriptions (profile_id, description) VALUES (?1, ?2)
+             ON CONFLICT(profile_id) DO UPDATE SET description=excluded.description",
+            params![profile.id, profile.description],
         )?;
         let added = new_id.as_ref().filter(|_| new_id != old_id);
         if let Some(id) = added {
@@ -233,6 +279,49 @@ impl Store {
         Ok(())
     }
 
+    pub fn activity(&self) -> Result<HashMap<String, Activity>> {
+        let mut statement = self.0.prepare(
+            "SELECT profile_id, last_ssh, last_deployment, deployment_succeeded FROM server_activity",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                Activity {
+                    last_ssh: row.get(1)?,
+                    last_deployment: row
+                        .get::<_, Option<i64>>(2)?
+                        .zip(row.get::<_, Option<bool>>(3)?),
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn record_activity(&self, profile: &Profile, event: ActivityEvent) -> Result<()> {
+        match event {
+            ActivityEvent::SshConnected(time) => {
+                self.0.execute(
+                    "INSERT INTO server_activity(profile_id, last_ssh)
+                     SELECT id, ?4 FROM profiles WHERE id = ?1 AND host = ?2 AND port = ?3
+                     ON CONFLICT(profile_id) DO UPDATE SET last_ssh=excluded.last_ssh
+                     WHERE server_activity.last_ssh IS NULL OR server_activity.last_ssh <= excluded.last_ssh",
+                    params![profile.id, profile.host, profile.port, time],
+                )?;
+            }
+            ActivityEvent::Deployment(time, succeeded) => {
+                self.0.execute(
+                    "INSERT INTO server_activity(profile_id, last_deployment, deployment_succeeded)
+                     SELECT id, ?4, ?5 FROM profiles WHERE id = ?1 AND host = ?2 AND port = ?3
+                     ON CONFLICT(profile_id) DO UPDATE SET last_deployment=excluded.last_deployment,
+                     deployment_succeeded=excluded.deployment_succeeded
+                     WHERE server_activity.last_deployment IS NULL OR server_activity.last_deployment <= excluded.last_deployment",
+                    params![profile.id, profile.host, profile.port, time, succeeded],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn recipe(&self, id: &str) -> Result<Recipe> {
         let payload: Option<String> = self
             .0
@@ -279,6 +368,7 @@ mod tests {
         let mut profile = Profile {
             id: "test-server".into(),
             name: "Server".into(),
+            description: String::new(),
             group: String::new(),
             host: "server.example.com".into(),
             port: 22,
@@ -298,6 +388,19 @@ mod tests {
                 .is_err()
         );
 
+        store
+            .record_activity(&profile, ActivityEvent::SshConnected(42))
+            .unwrap();
+        store
+            .record_activity(&profile, ActivityEvent::SshConnected(40))
+            .unwrap();
+        store
+            .record_activity(&profile, ActivityEvent::Deployment(44, false))
+            .unwrap();
+        let activity = &store.activity().unwrap()[&profile.id];
+        assert_eq!(activity.last_ssh, Some(42));
+        assert_eq!(activity.last_deployment, Some((44, false)));
+
         profile.name = "Renamed server".into();
         store.save(&profile, Zeroizing::new(String::new())).unwrap();
         let trusted = store.profiles().unwrap().remove(0);
@@ -307,5 +410,41 @@ mod tests {
         store.save(&profile, Zeroizing::new(String::new())).unwrap();
         assert!(store.profiles().unwrap()[0].fingerprint.is_empty());
         assert!(store.update_host_key(&trusted, "").is_err());
+        store
+            .record_activity(&trusted, ActivityEvent::SshConnected(100))
+            .unwrap();
+        assert!(store.activity().unwrap().is_empty());
+    }
+
+    #[test]
+    fn existing_profiles_can_save_and_clear_a_description() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE profiles (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, group_name TEXT NOT NULL,
+                host TEXT NOT NULL, port INTEGER NOT NULL, username TEXT NOT NULL,
+                fingerprint TEXT NOT NULL, key_path TEXT NOT NULL, credential_id TEXT
+             );
+             INSERT INTO profiles VALUES (
+                'server', 'Original name', '', '192.0.2.10', 22, 'user',
+                'SHA256:existing-pin', '/tmp/fixture-key', NULL
+             );",
+        )
+        .unwrap();
+        let mut store = Store::initialize(db).unwrap();
+        let mut profile = store.profiles().unwrap().remove(0);
+        assert!(profile.description.is_empty());
+
+        profile.name = "Production API".into();
+        profile.description = "Main API\nMaintenance after 18:00".into();
+        store.save(&profile, Zeroizing::new(String::new())).unwrap();
+        let mut saved = store.profiles().unwrap().remove(0);
+        assert_eq!(saved.name, profile.name);
+        assert_eq!(saved.description, profile.description);
+        assert_eq!(saved.fingerprint, profile.fingerprint);
+
+        saved.description.clear();
+        store.save(&saved, Zeroizing::new(String::new())).unwrap();
+        assert!(store.profiles().unwrap()[0].description.is_empty());
     }
 }
