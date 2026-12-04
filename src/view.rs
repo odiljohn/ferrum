@@ -32,10 +32,19 @@ const ACTIVE: u32 = 0x20334e;
 const DEEP_GREEN: u32 = 0x183829;
 const YELLOW: u32 = 0xe6bc72;
 const RED: u32 = 0xf29299;
+#[cfg(target_os = "macos")]
 const MONO: &str = "Menlo";
+#[cfg(not(target_os = "macos"))]
+const MONO: &str = "DejaVu Sans Mono";
 const GLASS_EDGE: u32 = 0xbcd3eb24;
 const GLASS_TEXT: u32 = 0xbdc9d9;
-const WINDOW_BUTTON_SPACE: Pixels = px(80.0);
+/// Space reserved so the centered title clears the window buttons: the macOS
+/// traffic lights on the left, or gpui-component's three 34px client-side
+/// controls on the right on Linux (which the title bar places itself).
+#[cfg(target_os = "macos")]
+const TITLE_INSET: (Pixels, Pixels) = (px(80.0), px(80.0));
+#[cfg(not(target_os = "macos"))]
+const TITLE_INSET: (Pixels, Pixels) = (px(102.0), px(0.0));
 
 fn header_material() -> Background {
     linear_gradient(
@@ -101,8 +110,8 @@ impl Render for Workspace {
                 TitleBar::new()
                     .bg(header_material())
                     .border_color(rgba(GLASS_EDGE))
-                    .pl(WINDOW_BUTTON_SPACE)
-                    .pr(WINDOW_BUTTON_SPACE)
+                    .pl(TITLE_INSET.0)
+                    .pr(TITLE_INSET.1)
                     .child(
                         row()
                             .size_full()
@@ -590,7 +599,7 @@ impl Workspace {
                 .child(field("Server name (optional)", &form.name, locked))
                 .child(field("Host or IP address", &form.address, locked)))
             .child(div().text_size(px(12.0)).text_color(rgb(MUTED))
-                .child("Use user@host for a different SSH username, or host:port for a custom port. A bare host uses your Mac username."))
+                .child("Use user@host for a different SSH username, or host:port for a custom port. A bare host uses your local username."))
             .child(field("Description (optional)", &form.description, locked));
 
         let mut authentication = card()
@@ -677,7 +686,7 @@ impl Workspace {
             footer = footer.child(control("remove-profile", "Remove server", Kind::Danger, locked, cx.listener(move |this, _, _, cx| {
                 this.confirm(
                     format!("Remove {}?", profile.name),
-                    "This deletes the profile, saved credentials and deployment recipe from this Mac.",
+                    "This deletes the profile, saved credentials and deployment recipe from this computer.",
                     Action::Remove(profile.clone()), cx,
                 );
             })));

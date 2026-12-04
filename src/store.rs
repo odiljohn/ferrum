@@ -8,14 +8,11 @@ use std::{
 
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
-use security_framework::passwords::{
-    delete_generic_password, get_generic_password, set_generic_password,
-};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-const KEYCHAIN_SERVICE: &str = "app.ferrum.ssh";
+use crate::secrets;
 
 #[derive(Clone)]
 pub struct Profile {
@@ -78,8 +75,7 @@ impl Store {
     pub fn open() -> Result<Self> {
         let directory = match env::var_os("FERRUM_DATA_DIR").filter(|path| !path.is_empty()) {
             Some(path) => PathBuf::from(path),
-            None => PathBuf::from(env::var_os("HOME").context("HOME is unavailable")?)
-                .join("Library/Application Support/Ferrum"),
+            None => default_data_dir()?,
         };
         fs::DirBuilder::new()
             .recursive(true)
@@ -200,12 +196,13 @@ impl Store {
         )?;
         let added = new_id.as_ref().filter(|_| new_id != old_id);
         if let Some(id) = added {
-            set_generic_password(KEYCHAIN_SERVICE, id, secret.as_bytes())
-                .context("Could not save credentials to macOS Keychain")?;
+            secrets::set(id, secret.as_bytes()).with_context(|| {
+                format!("Could not save credentials to {}", secrets::STORE_NAME)
+            })?;
         }
         if let Err(error) = tx.commit() {
             if let Some(id) = added {
-                let _ = delete_generic_password(KEYCHAIN_SERVICE, id);
+                let _ = secrets::delete(id);
             }
             return Err(error.into());
         }
@@ -258,7 +255,7 @@ impl Store {
 
     pub fn reap_credentials(&self) {
         if let Err(error) = self.reap() {
-            tracing::warn!(%error, "Keychain cleanup will retry at startup");
+            tracing::warn!(%error, "Credential cleanup will retry at startup");
         }
     }
 
@@ -268,11 +265,7 @@ impl Store {
             .query_map([], |row| row.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         for id in ids {
-            match delete_generic_password(KEYCHAIN_SERVICE, &id) {
-                Ok(()) => {}
-                Err(error) if error.code() == -25300 => {}
-                Err(error) => return Err(error.into()),
-            }
+            secrets::delete(&id)?;
             self.0
                 .execute("DELETE FROM retired_credentials WHERE id = ?1", [id])?;
         }
@@ -348,12 +341,32 @@ impl Store {
     }
 }
 
+/// `~/Library/Application Support/Ferrum` on macOS, and
+/// `$XDG_DATA_HOME/ferrum` (default `~/.local/share/ferrum`) on Linux.
+fn default_data_dir() -> Result<PathBuf> {
+    let home = || -> Result<PathBuf> {
+        Ok(PathBuf::from(
+            env::var_os("HOME").context("HOME is unavailable")?,
+        ))
+    };
+    if cfg!(target_os = "macos") {
+        return Ok(home()?.join("Library/Application Support/Ferrum"));
+    }
+    let data_home = env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    Ok(match data_home {
+        Some(path) => path,
+        None => home()?.join(".local/share"),
+    }
+    .join("ferrum"))
+}
+
 pub fn credential(id: &Option<String>) -> Result<Option<Zeroizing<Vec<u8>>>> {
     id.as_ref()
         .map(|id| {
-            get_generic_password(KEYCHAIN_SERVICE, id)
-                .map(Zeroizing::new)
-                .context("Could not read credentials from macOS Keychain")
+            secrets::get(id)
+                .with_context(|| format!("Could not read credentials from {}", secrets::STORE_NAME))
         })
         .transpose()
 }

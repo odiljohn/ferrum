@@ -1,5 +1,6 @@
 mod monitor;
 mod operations;
+mod secrets;
 mod ssh;
 mod store;
 mod terminal;
@@ -42,9 +43,23 @@ fn main() -> Result<()> {
         theme.primary_foreground = rgb(0x111722).into();
         theme.primary_hover = rgb(0xb2cbff).into();
         theme.primary_active = rgb(0x82a9fa).into();
-        theme.background = rgba(0x111722bf).into();
+        // Linux compositors rarely honor blur, so a translucent window would
+        // show the desktop through it unblurred.
+        theme.background = if cfg!(target_os = "macos") {
+            rgba(0x111722bf).into()
+        } else {
+            rgb(0x111722).into()
+        };
         cx.on_action(|_: &Quit, cx| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        // Without a global menu bar, closing the only window should end the app.
+        #[cfg(not(target_os = "macos"))]
+        cx.on_window_closed(|cx| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.bind_keys([KeyBinding::new("secondary-q", Quit, None)]);
         cx.set_menus(vec![Menu {
             name: "Ferrum".into(),
             items: vec![MenuItem::action("Quit Ferrum", Quit)],
@@ -53,8 +68,13 @@ fn main() -> Result<()> {
         let bounds = Bounds::centered(None, size(px(1200.0), px(810.0)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            app_id: Some("app.ferrum".into()),
             window_min_size: Some(size(px(840.0), px(560.0))),
-            window_background: WindowBackgroundAppearance::Blurred,
+            window_background: if cfg!(target_os = "macos") {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            },
             titlebar: Some(TitlebarOptions {
                 title: Some("Ferrum".into()),
                 ..TitleBar::title_bar_options()

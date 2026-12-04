@@ -2,7 +2,7 @@
 name = "ferrum"
 version = "0.1.0"
 edition = "2024"
-description = "Native macOS workspace for managing Linux servers over SSH"
+description = "Native macOS and Linux workspace for managing Linux servers over SSH"
 publish = false
 
 [dependencies]
@@ -13,7 +13,6 @@ gpui-component = "=0.5.0"
 rusqlite = "0.37"
 russh = { version = "0.65.4", default-features = false, features = ["ring", "rsa"] }
 russh-sftp = "4"
-security-framework = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
@@ -22,3 +21,11 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
+# macOS ships SQLite; most Linux systems only have it without headers.
+rusqlite = { version = "0.37", features = ["bundled"] }
