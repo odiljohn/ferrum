@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Ferrum
+GenericName=Server Manager
+Comment=Administer Linux servers over SSH
+Exec=ferrum
+Icon=app.ferrum
+Terminal=false
+Categories=Network;System;RemoteAccess;
+Keywords=ssh;sftp;server;docker;systemd;
+StartupWMClass=app.ferrum
